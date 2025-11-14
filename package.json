@@ -1,0 +1,34 @@
+{
+  "name": "pixelSolar",
+  "author": "MakeAwesomeHappen",
+  "version": "1.0.0",
+  "keywords": ["pixel"],
+  "private": true,
+  "dependencies": {},
+  "pebble": {
+    "displayName": "pixelSolar",
+    "uuid": "70c0ac5f-7aa5-462b-b576-fab27360d4a8",
+    "sdkVersion": "3",
+    "enableMultiJS": true,
+    "targetPlatforms": [
+      "aplite",
+      "basalt",
+      "chalk",
+      "diorite",
+      "emery",
+      "flint"
+    ],
+    "watchapp": {
+      "watchface": true
+    },
+    "messageKeys": [
+      "RequestSunData",
+      "SunriseMinutes",
+      "SunsetMinutes",
+      "SunriseTomorrowMinutes"
+    ],
+    "resources": {
+      "media": []
+    }
+  }
+}

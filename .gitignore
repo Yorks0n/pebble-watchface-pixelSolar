@@ -1,0 +1,19 @@
+# General macOS system files
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+
+# macOS metadata directories
+.Spotlight-V100
+.Trashes
+._*
+
+# macOS AFP share metadata
+.AppleDB
+.AppleDesktop
+Network Trash Folder
+Temporary Items
+.apdisk
+
+build
