@@ -32,6 +32,21 @@
 #define SUN_REQUEST_INTERVAL_MIN 60
 
 typedef enum {
+  PIXEL_NONE = 0,    // 空
+  PIXEL_DIGIT_HOUR,
+  PIXEL_DIGIT_MIN,
+  PIXEL_DECORATION,
+  PIXEL_BACKGROUND
+} PixelType;
+
+typedef struct {
+  bool      on;
+  PixelType type;
+  uint8_t   brightness;
+  int8_t    anim_phase;
+} PixelCell;
+
+typedef enum {
   SunIconNone,
   SunIconSunrise,
   SunIconSunset,
@@ -46,6 +61,7 @@ static int s_sunrise_tomorrow_minutes = -1;
 static SunIconType s_display_icon = SunIconNone;
 static int s_display_minutes = -1;
 static time_t s_last_sun_request = 0;
+static PixelCell s_grid[GRID_ROWS][GRID_COLS];
 
 static int prv_minutes_from_tm(const struct tm *time_info);
 static void prv_update_sun_display(int current_minutes);
@@ -144,6 +160,161 @@ static GColor prv_digit_color(void) {
 #endif
 }
 
+static void prv_clear_grid(void) {
+  for(int row = 0; row < GRID_ROWS; ++row) {
+    for(int col = 0; col < GRID_COLS; ++col) {
+      PixelCell *cell = &s_grid[row][col];
+      cell->on = false;
+      cell->type = PIXEL_BACKGROUND;
+      cell->brightness = 0;
+      cell->anim_phase = 0;
+    }
+  }
+}
+
+static void prv_set_cell(int row, int col, PixelType type, uint8_t brightness) {
+  if(row < 0 || row >= GRID_ROWS || col < 0 || col >= GRID_COLS) {
+    return;
+  }
+  PixelCell *cell = &s_grid[row][col];
+  cell->on = true;
+  cell->type = type;
+  cell->brightness = brightness;
+  cell->anim_phase = 0;
+}
+
+static void prv_plot_digit_to_grid(int digit, int origin_row, int origin_col, PixelType type) {
+  if(digit < 0 || digit > 9) {
+    return;
+  }
+  for(int r = 0; r < DIGIT_ROWS; ++r) {
+    const uint8_t row_bits = DIGIT_3x7[digit][r];
+    for(int c = 0; c < DIGIT_COLS; ++c) {
+      const bool bit_on = (row_bits >> (DIGIT_COLS - 1 - c)) & 0x1;
+      if(!bit_on) {
+        continue;
+      }
+      const int base_row = origin_row + r * ROW_SCALE;
+      const int base_col = origin_col + c * COL_SCALE;
+      for(int dy = 0; dy < ROW_SCALE; ++dy) {
+        for(int dx = 0; dx < COL_SCALE; ++dx) {
+          prv_set_cell(base_row + dy, base_col + dx, type, 255);
+        }
+      }
+    }
+  }
+}
+
+static void prv_plot_colon_to_grid(int start_col) {
+  const int rows[] = {2, 4};
+  for(size_t i = 0; i < ARRAY_LENGTH(rows); ++i) {
+    const int base_row = DIGIT_ROW_OFFSET + rows[i] * ROW_SCALE;
+    for(int dy = 0; dy < ROW_SCALE; ++dy) {
+      prv_set_cell(base_row + dy, start_col, PIXEL_DIGIT_HOUR, 255);
+    }
+  }
+}
+
+static void prv_plot_digits(void) {
+  const int component_cols = DIGIT_COLS * DIGIT_COUNT + COLON_COLS;
+  const int total_gaps = 4 * SYMBOL_GAP;
+  const int digit_band_cols = component_cols + total_gaps;
+  const int left_margin = (GRID_COLS - digit_band_cols) / 2;
+
+  int col = left_margin;
+  prv_plot_digit_to_grid(s_time_digits[0], DIGIT_ROW_OFFSET, col, PIXEL_DIGIT_HOUR);
+  col += DIGIT_COLS + SYMBOL_GAP;
+
+  prv_plot_digit_to_grid(s_time_digits[1], DIGIT_ROW_OFFSET, col, PIXEL_DIGIT_HOUR);
+  col += DIGIT_COLS + SYMBOL_GAP;
+
+  prv_plot_colon_to_grid(col);
+  col += COLON_COLS + SYMBOL_GAP;
+
+  prv_plot_digit_to_grid(s_time_digits[2], DIGIT_ROW_OFFSET, col, PIXEL_DIGIT_MIN);
+  col += DIGIT_COLS + SYMBOL_GAP;
+
+  prv_plot_digit_to_grid(s_time_digits[3], DIGIT_ROW_OFFSET, col, PIXEL_DIGIT_MIN);
+}
+
+static void prv_plot_small_digit(int start_col, int start_row, int digit, PixelType type) {
+  if(digit < 0 || digit > 9) {
+    return;
+  }
+  for(int row = 0; row < SMALL_DIGIT_ROWS; ++row) {
+    const uint8_t bits = SMALL_DIGITS[digit][row];
+    for(int col = 0; col < SMALL_DIGIT_COLS; ++col) {
+      if(bits & (1 << (SMALL_DIGIT_COLS - 1 - col))) {
+        prv_set_cell(start_row + row, start_col + col, type, 255);
+      }
+    }
+  }
+}
+
+static void prv_plot_small_digit_pair(int start_col, int start_row, int first_digit, int second_digit, PixelType type) {
+  prv_plot_small_digit(start_col, start_row, first_digit, type);
+  prv_plot_small_digit(start_col + SMALL_DIGIT_COLS + SMALL_DIGIT_GAP, start_row, second_digit, type);
+}
+
+static void prv_plot_small_time(int start_col, int minutes) {
+  if(minutes < 0) {
+    return;
+  }
+
+  const int hour = minutes / 60;
+  const int minute = minutes % 60;
+
+  prv_plot_small_digit_pair(start_col, SMALL_HOUR_ROW, hour / 10, hour % 10, PIXEL_DECORATION);
+  prv_plot_small_digit_pair(start_col, SMALL_MINUTE_ROW, minute / 10, minute % 10, PIXEL_DECORATION);
+}
+
+static void prv_plot_icon_rows(int start_col, int start_row, const uint16_t *rows, int row_count, PixelType type) {
+  for(int row = 0; row < row_count; ++row) {
+    const uint16_t mask = rows[row];
+    if(mask == 0) {
+      continue;
+    }
+    for(int col = 0; col < ICON_COLS; ++col) {
+      const uint16_t bit = 1 << (ICON_COLS - 1 - col);
+      if(mask & bit) {
+        prv_set_cell(start_row + row, start_col + col, type, 255);
+      }
+    }
+  }
+}
+
+static void prv_plot_next_sun_icon(void) {
+  if(s_display_icon == SunIconNone || s_display_minutes < 0) {
+    return;
+  }
+
+  const bool draw_sunrise = (s_display_icon == SunIconSunrise);
+  const uint16_t *pattern = draw_sunrise ? SUNRISE_PATTERN : SUNSET_PATTERN;
+  const int rows = draw_sunrise ? SUNRISE_ROWS : SUNSET_ROWS;
+
+  prv_plot_icon_rows(ICON_START_COL, ICON_START_ROW, pattern, rows, PIXEL_DECORATION);
+}
+
+static GColor prv_color_for_cell(int row, const PixelCell *cell) {
+  const bool is_top_half = row < TOP_ROWS;
+  const GColor background = is_top_half ? GColorWhite : prv_lower_bg_color();
+  if(!cell->on) {
+    return background;
+  }
+
+  switch(cell->type) {
+    case PIXEL_DIGIT_HOUR:
+    case PIXEL_DIGIT_MIN:
+      return prv_digit_color();
+    case PIXEL_DECORATION:
+      return GColorWhite;
+    case PIXEL_BACKGROUND:
+    case PIXEL_NONE:
+    default:
+      return background;
+  }
+}
+
 static void prv_update_time(const struct tm *tick_time) {
   const int hour = tick_time->tm_hour;
   const int minute = tick_time->tm_min;
@@ -180,130 +351,14 @@ static void prv_draw_grid_lines(GContext *ctx, int origin_x, int origin_y, int c
   }
 }
 
-static void prv_draw_digit(GContext *ctx, int origin_x, int origin_y, int cell_size, int start_col, int digit, GColor color) {
-  if(digit < 0 || digit > 9) {
-    return;
-  }
-  for(int row = 0; row < DIGIT_ROWS; ++row) {
-    const uint8_t bits = DIGIT_3x7[digit][row];
-    for(int col = 0; col < DIGIT_COLS; ++col) {
-      if(bits & (1 << (DIGIT_COLS - 1 - col))) {
-        for(int dy = 0; dy < ROW_SCALE; ++dy) {
-          for(int dx = 0; dx < COL_SCALE; ++dx) {
-            prv_draw_cell(ctx, origin_x, origin_y, cell_size,
-                start_col + col * COL_SCALE + dx,
-                DIGIT_ROW_OFFSET + row * ROW_SCALE + dy,
-                color);
-          }
-        }
-      }
+static void prv_render_grid(GContext *ctx, int origin_x, int origin_y, int cell_size) {
+  for(int row = 0; row < GRID_ROWS; ++row) {
+    for(int col = 0; col < GRID_COLS; ++col) {
+      const PixelCell *cell = &s_grid[row][col];
+      const GColor color = prv_color_for_cell(row, cell);
+      prv_draw_cell(ctx, origin_x, origin_y, cell_size, col, row, color);
     }
   }
-}
-
-static void prv_draw_colon(GContext *ctx, int origin_x, int origin_y, int cell_size, int start_col, GColor color) {
-  // 单列冒号：在 5x7 框的行 2 和行 4 处各画 1 列，符合参考图“细点”风格
-  const int rows[] = {2, 4};
-  for (size_t i = 0; i < ARRAY_LENGTH(rows); ++i) {
-    const int base_row = rows[i];
-    for (int dy = 0; dy < ROW_SCALE; ++dy) {
-      prv_draw_cell(ctx, origin_x, origin_y, cell_size,
-          start_col,                       // 仅 1 列
-          DIGIT_ROW_OFFSET + base_row * ROW_SCALE + dy,
-          color);
-    }
-  }
-}
-
-static void prv_draw_digits(GContext *ctx, int origin_x, int origin_y, int cell_size) {
-  const GColor color = prv_digit_color();
-  const int component_cols = DIGIT_COLS * DIGIT_COUNT + COLON_COLS;
-  const int total_gaps = 4 * SYMBOL_GAP; // between each symbol
-  const int digit_band_cols = component_cols + total_gaps;
-  const int left_margin = (GRID_COLS - digit_band_cols) / 2;
-
-  int col = left_margin;
-  prv_draw_digit(ctx, origin_x, origin_y, cell_size, col, s_time_digits[0], color);
-  col += DIGIT_COLS + SYMBOL_GAP;
-
-  prv_draw_digit(ctx, origin_x, origin_y, cell_size, col, s_time_digits[1], color);
-  col += DIGIT_COLS + SYMBOL_GAP;
-
-  prv_draw_colon(ctx, origin_x, origin_y, cell_size, col, color);
-  col += COLON_COLS + SYMBOL_GAP;
-
-  prv_draw_digit(ctx, origin_x, origin_y, cell_size, col, s_time_digits[2], color);
-  col += DIGIT_COLS + SYMBOL_GAP;
-
-  prv_draw_digit(ctx, origin_x, origin_y, cell_size, col, s_time_digits[3], color);
-}
-
-static void prv_draw_small_digit(GContext *ctx, int origin_x, int origin_y, int cell_size,
-    int start_col, int start_row, int digit, GColor color) {
-  if(digit < 0 || digit > 9) {
-    return;
-  }
-  for(int row = 0; row < SMALL_DIGIT_ROWS; ++row) {
-    const uint8_t bits = SMALL_DIGITS[digit][row];
-    for(int col = 0; col < SMALL_DIGIT_COLS; ++col) {
-      if(bits & (1 << (SMALL_DIGIT_COLS - 1 - col))) {
-        prv_draw_cell(ctx, origin_x, origin_y, cell_size,
-            start_col + col,
-            start_row + row,
-            color);
-      }
-    }
-  }
-}
-
-static void prv_draw_small_digit_pair(GContext *ctx, int origin_x, int origin_y, int cell_size,
-    int start_col, int start_row, int first_digit, int second_digit, GColor color) {
-  prv_draw_small_digit(ctx, origin_x, origin_y, cell_size, start_col, start_row, first_digit, color);
-  prv_draw_small_digit(ctx, origin_x, origin_y, cell_size,
-      start_col + SMALL_DIGIT_COLS + SMALL_DIGIT_GAP, start_row, second_digit, color);
-}
-
-static void prv_draw_small_time(GContext *ctx, int origin_x, int origin_y, int cell_size,
-    int start_col, int minutes, GColor color) {
-  if(minutes < 0) {
-    return;
-  }
-
-  const int hour = minutes / 60;
-  const int minute = minutes % 60;
-
-  prv_draw_small_digit_pair(ctx, origin_x, origin_y, cell_size,
-      start_col, SMALL_HOUR_ROW, hour / 10, hour % 10, color);
-
-  prv_draw_small_digit_pair(ctx, origin_x, origin_y, cell_size,
-      start_col, SMALL_MINUTE_ROW, minute / 10, minute % 10, color);
-}
-
-static void prv_draw_icon_rows(GContext *ctx, int origin_x, int origin_y, int cell_size,
-    int start_col, int start_row, const uint16_t *rows, int row_count, GColor color) {
-  for(int row = 0; row < row_count; ++row) {
-    const uint16_t mask = rows[row];
-    if(mask == 0) {
-      continue;
-    }
-    for(int col = 0; col < ICON_COLS; ++col) {
-      const uint16_t bit = 1 << (ICON_COLS - 1 - col);
-      if(mask & bit) {
-        prv_draw_cell(ctx, origin_x, origin_y, cell_size, start_col + col, start_row + row, color);
-      }
-    }
-  }
-}
-
-static void prv_draw_next_sun_icon(GContext *ctx, int origin_x, int origin_y, int cell_size) {
-  if(s_display_icon == SunIconNone || s_display_minutes < 0) {
-    return;
-  }
-  const bool draw_sunrise = (s_display_icon == SunIconSunrise);
-  const uint16_t *pattern = draw_sunrise ? SUNRISE_PATTERN : SUNSET_PATTERN;
-  const int rows = draw_sunrise ? SUNRISE_ROWS : SUNSET_ROWS;
-  prv_draw_icon_rows(ctx, origin_x, origin_y, cell_size,
-      ICON_START_COL, ICON_START_ROW, pattern, rows, GColorWhite);
 }
 
 static int prv_minutes_from_tm(const struct tm *time_info) {
@@ -439,19 +494,11 @@ static void prv_grid_update_proc(Layer *layer, GContext *ctx) {
 
   graphics_context_set_antialiased(ctx, false);
 
-  for(int row = 0; row < GRID_ROWS; ++row) {
-    const bool is_top_half = row < TOP_ROWS;
-    const GColor bg = is_top_half ? GColorWhite : prv_lower_bg_color();
-    for(int col = 0; col < GRID_COLS; ++col) {
-      prv_draw_cell(ctx, origin_x, origin_y, cell_size, col, row, bg);
-    }
-  }
-
-  prv_draw_digits(ctx, origin_x, origin_y, cell_size);
-  const GColor info_color = GColorWhite;
-  prv_draw_small_time(ctx, origin_x, origin_y, cell_size,
-      SMALL_TIME_START_COL, s_display_minutes, info_color);
-  prv_draw_next_sun_icon(ctx, origin_x, origin_y, cell_size);
+  prv_clear_grid();
+  prv_plot_digits();
+  prv_plot_small_time(SMALL_TIME_START_COL, s_display_minutes);
+  prv_plot_next_sun_icon();
+  prv_render_grid(ctx, origin_x, origin_y, cell_size);
   prv_draw_grid_lines(ctx, origin_x, origin_y, cell_size);
 }
 
