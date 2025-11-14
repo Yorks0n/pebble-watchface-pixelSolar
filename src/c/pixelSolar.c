@@ -30,6 +30,10 @@
 #define SMALL_MINUTE_ROW (SMALL_HOUR_ROW + SMALL_DIGIT_ROWS + SMALL_BLOCK_GAP)
 
 #define SUN_REQUEST_INTERVAL_MIN 60
+#define SUN_GROUND_ROW (ICON_START_ROW + SUNRISE_ROWS - 1)
+#define SUN_TOP_ROW ((ICON_START_ROW < SMALL_HOUR_ROW) ? ICON_START_ROW : SMALL_HOUR_ROW)
+#define SUN_ANIM_STEPS (SUN_GROUND_ROW - SUN_TOP_ROW)
+#define SUN_ANIM_INTERVAL_MS 80
 
 typedef enum {
   PIXEL_NONE = 0,    // 空
@@ -47,6 +51,12 @@ typedef struct {
 } PixelCell;
 
 typedef enum {
+  SunAnimNone,
+  SunAnimFalling,
+  SunAnimRising
+} SunAnimPhase;
+
+typedef enum {
   SunIconNone,
   SunIconSunrise,
   SunIconSunset,
@@ -62,12 +72,21 @@ static SunIconType s_display_icon = SunIconNone;
 static int s_display_minutes = -1;
 static time_t s_last_sun_request = 0;
 static PixelCell s_grid[GRID_ROWS][GRID_COLS];
+static SunAnimPhase s_sun_anim_phase = SunAnimNone;
+static int s_sun_anim_step = 0;
+static SunIconType s_next_display_icon = SunIconNone;
+static int s_next_display_minutes = -1;
+static AppTimer *s_sun_anim_timer = NULL;
+static int s_last_auto_anim_second_of_day = -1;
 
 static int prv_minutes_from_tm(const struct tm *time_info);
 static void prv_update_sun_display(int current_minutes);
 static void prv_refresh_next_event_now(void);
 static void prv_request_sun_data(void);
 static void prv_maybe_request_sun_data(void);
+static void prv_compute_sun_display_for_minutes(int current_minutes, SunIconType *out_icon, int *out_minutes);
+static void prv_start_sun_transition_anim(int current_minutes);
+static void prv_sun_anim_step_cb(void *context);
 
 // 3x5 digits for compact sunrise/sunset times
 static const uint8_t SMALL_DIGITS[10][SMALL_DIGIT_ROWS] = {
@@ -237,7 +256,17 @@ static void prv_plot_digits(void) {
   prv_plot_digit_to_grid(s_time_digits[3], DIGIT_ROW_OFFSET, col, PIXEL_DIGIT_MIN);
 }
 
-static void prv_plot_small_digit(int start_col, int start_row, int digit, PixelType type) {
+static int prv_anim_vertical_offset(void) {
+  if(s_sun_anim_phase == SunAnimFalling) {
+    return s_sun_anim_step;
+  }
+  if(s_sun_anim_phase == SunAnimRising) {
+    return SUN_ANIM_STEPS - s_sun_anim_step;
+  }
+  return 0;
+}
+
+static void prv_plot_small_digit(int start_col, int start_row, int digit, PixelType type, int vertical_offset) {
   if(digit < 0 || digit > 9) {
     return;
   }
@@ -245,15 +274,19 @@ static void prv_plot_small_digit(int start_col, int start_row, int digit, PixelT
     const uint8_t bits = SMALL_DIGITS[digit][row];
     for(int col = 0; col < SMALL_DIGIT_COLS; ++col) {
       if(bits & (1 << (SMALL_DIGIT_COLS - 1 - col))) {
-        prv_set_cell(start_row + row, start_col + col, type, 255);
+        int dest_row = start_row + row + vertical_offset;
+        if(dest_row > SUN_GROUND_ROW) {
+          dest_row = SUN_GROUND_ROW;
+        }
+        prv_set_cell(dest_row, start_col + col, type, 255);
       }
     }
   }
 }
 
-static void prv_plot_small_digit_pair(int start_col, int start_row, int first_digit, int second_digit, PixelType type) {
-  prv_plot_small_digit(start_col, start_row, first_digit, type);
-  prv_plot_small_digit(start_col + SMALL_DIGIT_COLS + SMALL_DIGIT_GAP, start_row, second_digit, type);
+static void prv_plot_small_digit_pair(int start_col, int start_row, int first_digit, int second_digit, PixelType type, int vertical_offset) {
+  prv_plot_small_digit(start_col, start_row, first_digit, type, vertical_offset);
+  prv_plot_small_digit(start_col + SMALL_DIGIT_COLS + SMALL_DIGIT_GAP, start_row, second_digit, type, vertical_offset);
 }
 
 static void prv_plot_small_time(int start_col, int minutes) {
@@ -264,23 +297,10 @@ static void prv_plot_small_time(int start_col, int minutes) {
   const int hour = minutes / 60;
   const int minute = minutes % 60;
 
-  prv_plot_small_digit_pair(start_col, SMALL_HOUR_ROW, hour / 10, hour % 10, PIXEL_DECORATION);
-  prv_plot_small_digit_pair(start_col, SMALL_MINUTE_ROW, minute / 10, minute % 10, PIXEL_DECORATION);
-}
+  const int vertical_offset = prv_anim_vertical_offset();
 
-static void prv_plot_icon_rows(int start_col, int start_row, const uint16_t *rows, int row_count, PixelType type) {
-  for(int row = 0; row < row_count; ++row) {
-    const uint16_t mask = rows[row];
-    if(mask == 0) {
-      continue;
-    }
-    for(int col = 0; col < ICON_COLS; ++col) {
-      const uint16_t bit = 1 << (ICON_COLS - 1 - col);
-      if(mask & bit) {
-        prv_set_cell(start_row + row, start_col + col, type, 255);
-      }
-    }
-  }
+  prv_plot_small_digit_pair(start_col, SMALL_HOUR_ROW, hour / 10, hour % 10, PIXEL_DECORATION, vertical_offset);
+  prv_plot_small_digit_pair(start_col, SMALL_MINUTE_ROW, minute / 10, minute % 10, PIXEL_DECORATION, vertical_offset);
 }
 
 static void prv_plot_next_sun_icon(void) {
@@ -292,7 +312,49 @@ static void prv_plot_next_sun_icon(void) {
   const uint16_t *pattern = draw_sunrise ? SUNRISE_PATTERN : SUNSET_PATTERN;
   const int rows = draw_sunrise ? SUNRISE_ROWS : SUNSET_ROWS;
 
-  prv_plot_icon_rows(ICON_START_COL, ICON_START_ROW, pattern, rows, PIXEL_DECORATION);
+  if(rows <= 0) {
+    return;
+  }
+
+  const int ground_row_index = rows - 1;
+
+  const int offset = prv_anim_vertical_offset();
+
+  const uint16_t ground_mask = pattern[ground_row_index];
+  if(ground_mask) {
+    for(int col = 0; col < ICON_COLS; ++col) {
+      const uint16_t bit = 1 << (ICON_COLS - 1 - col);
+      if(ground_mask & bit) {
+        prv_set_cell(ICON_START_ROW + ground_row_index,
+            ICON_START_COL + col,
+            PIXEL_DECORATION,
+            255);
+      }
+    }
+  }
+
+  for(int row = 0; row < ground_row_index; ++row) {
+    const uint16_t mask = pattern[row];
+    if(mask == 0) {
+      continue;
+    }
+
+    int dest_row = ICON_START_ROW + row + offset;
+    const int max_row = SUN_GROUND_ROW;
+    if(dest_row > max_row) {
+      dest_row = max_row;
+    }
+
+    for(int col = 0; col < ICON_COLS; ++col) {
+      const uint16_t bit = 1 << (ICON_COLS - 1 - col);
+      if(mask & bit) {
+        prv_set_cell(dest_row,
+            ICON_START_COL + col,
+            PIXEL_DECORATION,
+            255);
+      }
+    }
+  }
 }
 
 static GColor prv_color_for_cell(int row, const PixelCell *cell) {
@@ -323,8 +385,6 @@ static void prv_update_time(const struct tm *tick_time) {
   s_time_digits[1] = hour % 10;
   s_time_digits[2] = minute / 10;
   s_time_digits[3] = minute % 10;
-
-  prv_update_sun_display(prv_minutes_from_tm(tick_time));
 }
 
 static void prv_draw_cell(GContext *ctx, int origin_x, int origin_y, int cell_size, int col, int row, GColor color) {
@@ -368,30 +428,47 @@ static int prv_minutes_from_tm(const struct tm *time_info) {
   return time_info->tm_hour * 60 + time_info->tm_min;
 }
 
-static void prv_update_sun_display(int current_minutes) {
-  SunIconType new_icon = SunIconNone;
-  int new_minutes = -1;
+static void prv_compute_sun_display_for_minutes(
+    int current_minutes,
+    SunIconType *out_icon,
+    int *out_minutes) {
+
+  SunIconType icon = SunIconNone;
+  int minutes = -1;
 
   const bool has_sunrise_today = (s_sunrise_minutes >= 0);
   const bool has_sunset_today = (s_sunset_minutes >= 0);
   const bool has_sunrise_tomorrow = (s_sunrise_tomorrow_minutes >= 0);
 
   if(has_sunrise_today && current_minutes < s_sunrise_minutes) {
-    new_icon = SunIconSunrise;
-    new_minutes = s_sunrise_minutes;
+    icon = SunIconSunrise;
+    minutes = s_sunrise_minutes;
   } else if(has_sunset_today && current_minutes < s_sunset_minutes) {
-    new_icon = SunIconSunset;
-    new_minutes = s_sunset_minutes;
+    icon = SunIconSunset;
+    minutes = s_sunset_minutes;
   } else if(has_sunrise_tomorrow) {
-    new_icon = SunIconSunrise;
-    new_minutes = s_sunrise_tomorrow_minutes;
+    icon = SunIconSunrise;
+    minutes = s_sunrise_tomorrow_minutes;
   } else if(has_sunrise_today) {
-    new_icon = SunIconSunrise;
-    new_minutes = s_sunrise_minutes;
+    icon = SunIconSunrise;
+    minutes = s_sunrise_minutes;
   } else if(has_sunset_today) {
-    new_icon = SunIconSunset;
-    new_minutes = s_sunset_minutes;
+    icon = SunIconSunset;
+    minutes = s_sunset_minutes;
   }
+
+  if(out_icon) {
+    *out_icon = icon;
+  }
+  if(out_minutes) {
+    *out_minutes = minutes;
+  }
+}
+
+static void prv_update_sun_display(int current_minutes) {
+  SunIconType new_icon;
+  int new_minutes;
+  prv_compute_sun_display_for_minutes(current_minutes, &new_icon, &new_minutes);
 
   if(new_icon != s_display_icon || new_minutes != s_display_minutes) {
     s_display_icon = new_icon;
@@ -402,9 +479,68 @@ static void prv_update_sun_display(int current_minutes) {
   }
 }
 
+static void prv_start_sun_transition_anim(int current_minutes) {
+  if(s_sun_anim_phase != SunAnimNone) {
+    return;
+  }
+
+  prv_compute_sun_display_for_minutes(current_minutes + 1, &s_next_display_icon, &s_next_display_minutes);
+
+  s_sun_anim_phase = SunAnimFalling;
+  s_sun_anim_step = 0;
+
+  s_sun_anim_timer = app_timer_register(
+      SUN_ANIM_INTERVAL_MS,
+      prv_sun_anim_step_cb,
+      NULL);
+}
+
+static void prv_sun_anim_step_cb(void *context) {
+  if(s_sun_anim_phase == SunAnimNone) {
+    s_sun_anim_timer = NULL;
+    return;
+  }
+
+  s_sun_anim_step++;
+
+  if(s_sun_anim_phase == SunAnimFalling) {
+    if(s_sun_anim_step >= SUN_ANIM_STEPS) {
+      s_display_icon = s_next_display_icon;
+      s_display_minutes = s_next_display_minutes;
+      s_sun_anim_phase = SunAnimRising;
+      s_sun_anim_step = 0;
+    }
+  } else if(s_sun_anim_phase == SunAnimRising) {
+    if(s_sun_anim_step >= SUN_ANIM_STEPS) {
+      s_sun_anim_phase = SunAnimNone;
+      s_sun_anim_timer = NULL;
+      if(s_grid_layer) {
+        layer_mark_dirty(s_grid_layer);
+      }
+      return;
+    }
+  }
+
+  if(s_grid_layer) {
+    layer_mark_dirty(s_grid_layer);
+  }
+
+  s_sun_anim_timer = app_timer_register(
+      SUN_ANIM_INTERVAL_MS,
+      prv_sun_anim_step_cb,
+      NULL);
+}
+
 static void prv_refresh_next_event_now(void) {
   time_t now = time(NULL);
-  prv_update_sun_display(prv_minutes_from_tm(localtime(&now)));
+  struct tm *time_info = localtime(&now);
+  if(!time_info) {
+    return;
+  }
+
+  if(s_sun_anim_phase == SunAnimNone) {
+    prv_update_sun_display(prv_minutes_from_tm(time_info));
+  }
 }
 
 static int prv_sanitize_minutes(int minutes) {
@@ -504,6 +640,29 @@ static void prv_grid_update_proc(Layer *layer, GContext *ctx) {
 
 static void prv_tick_handler(struct tm *tick_time, TimeUnits units_changed) {
   prv_update_time(tick_time);
+
+  const int current_minutes = prv_minutes_from_tm(tick_time);
+  const int current_second_of_day =
+      tick_time->tm_hour * 3600 + tick_time->tm_min * 60 + tick_time->tm_sec;
+
+  if(s_sun_anim_phase == SunAnimNone) {
+    prv_update_sun_display(current_minutes);
+
+    if(s_display_icon != SunIconNone && s_display_minutes >= 0) {
+      const bool at_scheduled_time = (current_minutes == s_display_minutes);
+      const bool ten_second_tick = (tick_time->tm_sec % 10) == 0 &&
+          current_second_of_day != s_last_auto_anim_second_of_day;
+
+      if(ten_second_tick) {
+        s_last_auto_anim_second_of_day = current_second_of_day;
+      }
+
+      if(at_scheduled_time || ten_second_tick) {
+        prv_start_sun_transition_anim(current_minutes);
+      }
+    }
+  }
+
   if(s_grid_layer) {
     layer_mark_dirty(s_grid_layer);
   }
@@ -533,12 +692,16 @@ static void prv_init(void) {
   });
 
   const time_t now = time(NULL);
-  prv_update_time(localtime(&now));
+  struct tm *time_info = localtime(&now);
+  if(time_info) {
+    prv_update_time(time_info);
+    prv_update_sun_display(prv_minutes_from_tm(time_info));
+  }
 
   const bool animated = true;
   window_stack_push(s_window, animated);
 
-  tick_timer_service_subscribe(MINUTE_UNIT, prv_tick_handler);
+  tick_timer_service_subscribe(SECOND_UNIT, prv_tick_handler);
 
   app_message_register_inbox_received(prv_inbox_received);
   app_message_register_inbox_dropped(prv_inbox_dropped);
@@ -549,6 +712,10 @@ static void prv_init(void) {
 }
 
 static void prv_deinit(void) {
+  if(s_sun_anim_timer) {
+    app_timer_cancel(s_sun_anim_timer);
+    s_sun_anim_timer = NULL;
+  }
   tick_timer_service_unsubscribe();
   app_message_deregister_callbacks();
   window_destroy(s_window);

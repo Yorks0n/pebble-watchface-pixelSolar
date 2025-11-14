@@ -6,8 +6,9 @@ alwaysApply: true
 上半屏幕部分背景为白色，用深灰色小方块的数字像素形式显示为当前时间，样式可以模仿根目录中的 gridtile.png。
 
 ## Note
-When you’re ready for a production build, delete or disable the FORCE_SHANGHAI_LOCATION section so PebbleKit JS goes back
-  to the device/emulator’s actual GPS data.
+当您准备进行生产构建时，请删除或禁用FORCE_SHANGHAI_LOCATION部分，以便PebbleKit JS恢复使用设备/模拟器的实际GPS数据。
+当准备生产时，需要删除让动画强制触发的按键功能。
+
 
 ## Project Overview
 
