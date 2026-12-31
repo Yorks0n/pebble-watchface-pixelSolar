@@ -17,3 +17,4 @@ Temporary Items
 .apdisk
 
 build
+.lock-waf_*

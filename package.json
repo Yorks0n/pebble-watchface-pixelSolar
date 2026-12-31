@@ -1,14 +1,18 @@
 {
   "name": "pixelSolar",
-  "author": "MakeAwesomeHappen",
-  "version": "1.0.0",
-  "keywords": ["pixel"],
+  "author": "Yorkson",
+  "version": "1.1.0",
+  "keywords": ["pixel", "solar"],
   "private": true,
   "dependencies": {},
   "pebble": {
     "displayName": "pixelSolar",
     "uuid": "70c0ac5f-7aa5-462b-b576-fab27360d4a8",
     "sdkVersion": "3",
+    "manifestVersion": 2,
+    "usesPermissions": [
+      "Location"
+    ],
     "enableMultiJS": true,
     "targetPlatforms": [
       "aplite",
@@ -16,16 +20,16 @@
       "chalk",
       "diorite",
       "emery",
-      "flint"
+      "flint",
+      "gabbro"
     ],
     "watchapp": {
       "watchface": true
     },
     "messageKeys": [
       "RequestSunData",
-      "SunriseMinutes",
-      "SunsetMinutes",
-      "SunriseTomorrowMinutes"
+      "LatitudeE6",
+      "LongitudeE6"
     ],
     "resources": {
       "media": []

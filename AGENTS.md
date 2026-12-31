@@ -7,7 +7,7 @@ alwaysApply: true
 
 ## Note
 当您准备进行生产构建时，请删除或禁用FORCE_SHANGHAI_LOCATION部分，以便PebbleKit JS恢复使用设备/模拟器的实际GPS数据。
-当准备生产时，需要删除让动画强制触发的按键功能。
+当准备生产时，需要删除让动画每隔十秒自动触发的效果。
 
 
 ## Project Overview
